@@ -15,6 +15,7 @@ const {
   default: makeWASocket,
   DisconnectReason,
   useMultiFileAuthState,
+  fetchLatestWaWebVersion,
   downloadMediaMessage,
   getAggregateVotesInPollMessage,
 } = require('@whiskeysockets/baileys');
@@ -27,6 +28,7 @@ const pino = require('pino');
 const db = require('./src/database');
 const { createManager } = require('./src/reliability');
 const { createConnectionManager } = require('./src/connection-manager');
+const { createVersionResolver } = require('./src/whatsapp-version');
 const { handleCommand } = require('./src/commands');
 const { extractBirthdayDetails } = require('./src/vision');
 
@@ -163,14 +165,19 @@ function buildCaption(name, birthday) {
 // ─── Baileys connection ───────────────────────────────────────────────────────
 
 let sock;
+const whatsappVersion = createVersionResolver({ fetchVersion: fetchLatestWaWebVersion });
 
 const connection = createConnectionManager({
   loggedOutCode: DisconnectReason.loggedOut,
   createSocket: async () => {
+    const version = await whatsappVersion.get();
     const { state, saveCreds } = await useMultiFileAuthState('.baileys_auth');
-    return { socket: makeWASocket({ auth: state, printQRInTerminal: false, logger: pino({ level: 'silent' }) }), saveCreds };
+    return { socket: makeWASocket({ version, auth: state, printQRInTerminal: false, logger: pino({ level: 'silent' }) }), saveCreds };
   },
-  onUpdate: ({ qr }) => { if (qr) qrcode.generate(qr, { small: true }); },
+  onUpdate: ({ qr, lastDisconnect }) => {
+    if (lastDisconnect?.error?.output?.statusCode === 405) whatsappVersion.invalidate();
+    if (qr) qrcode.generate(qr, { small: true });
+  },
   onReady: async (activeSocket) => { sock = activeSocket; globalSock = activeSocket; await schedulerManager.check(); },
   onMessage: async (activeSocket, { messages, type }) => {
     sock = activeSocket;

@@ -82,7 +82,8 @@ test('application routing preserves Rep commands, upload approval, reaction perm
       callbacks = options; return { getSocket: () => socket, start: () => options.onReady(socket) };
     } },
     './src/commands': load('src/commands.js', { './database': db, fs: {} }),
-    './src/vision': {}, express
+    './src/vision': {}, express,
+    './src/whatsapp-version': { createVersionResolver: () => ({ get: async () => [2, 3000, 1], invalidate() {} }) }
   };
   try {
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../index.js'), 'utf8'), {

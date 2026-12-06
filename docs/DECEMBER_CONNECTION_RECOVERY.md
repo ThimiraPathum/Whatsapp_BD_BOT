@@ -49,3 +49,19 @@ Local validation: 47 tests passed, 0 failed. Syntax and diff checks passed. The
 read-only database diagnostic was also exercised against an isolated in-memory
 database. Live recovery still requires the operator's deployment, connection
 logs and a successful /help reply; no production login was available here.
+
+## Follow-up: new pairing rejected with 405
+
+After the operator backed up the logged-out auth folder, the updated logs showed
+repeated statusCode 405 before any QR event. This is distinct from silent closure.
+Upstream reports describe the same symptom with stale Web client versions:
+https://github.com/WhiskeySockets/Baileys/issues/2733
+
+The socket now uses a current Web revision resolved with the installed Baileys
+fetchLatestWaWebVersion helper. Lookup uses a ten-second abort signal, single-flight
+requests, one-hour cache, and one-minute retry cooldown. A 405 invalidates the
+cache. Failed lookups are explicit and do not silently reuse a stale bundled
+version. No package upgrade, auth deletion or birthday database change is needed.
+Validation: 49 automated tests passed. A public version lookup succeeded locally
+on December 6 (2.3000.1057611741). This is not proof of live pairing success on
+Azure; verify a new QR event and connected event after the operator updates.

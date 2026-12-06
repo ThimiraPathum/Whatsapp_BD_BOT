@@ -163,7 +163,11 @@ function createManager({ db, getSocket, mainGroupId, repGroupId, timezone = 'Asi
         alert(key, 'Preview expired before send'); throw new Error('Expired preview');
       }
       const result = await deliver(key, 'preview', socket => socket.sendMessage(chat, content, options));
-      if (result.state !== 'completed') throw new Error('Preview pending or needs review');
+      if (result.state !== 'completed') {
+        const error = new Error('Preview pending or needs review');
+        error.code = 'PREVIEW_DEFERRED';
+        throw error;
+      }
       return { key: { id: state(key).message_id } };
     } };
     if (await sendDailyPreview(proxy, repGroupId)) {

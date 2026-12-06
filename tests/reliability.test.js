@@ -11,7 +11,7 @@ const { createConnectionManager } = require('../src/connection-manager');
 function harness(iso = '2026-11-02T18:30:00Z') {
   let now = new Date(iso), socket, backupCount = 0;
   const sql = new Database(':memory:');
-  const rows = [], sends = [], deleted = [], intervals = new Set(), jobs = [];
+  const rows = [], sends = [], deleted = [], intervals = new Set(), jobs = [], errors = [];
   const DateFake = class extends Date { constructor(...a) { super(...(a.length ? a : [now.getTime()])); } static now() { return now.getTime(); } };
   const db = { getDb: () => sql, isBotPaused: () => db.paused, paused: false,
     getPendingForToday: date => rows.filter(p => p.birthday === date && p.status === 'pending'),
@@ -29,7 +29,7 @@ function harness(iso = '2026-11-02T18:30:00Z') {
     const mod = { exports: {} };
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'src', file), 'utf8'), {
       module: mod, exports: mod.exports, require: name => { if (name in deps) return deps[name]; throw Error(name); },
-      console: { log() {}, error() {}, warn() {} }, Date: DateFake, Intl, Buffer,
+      console: { log() {}, error(...args) { errors.push(args); }, warn() {} }, Date: DateFake, Intl, Buffer,
       process: { env: { TIMEZONE: 'Asia/Colombo' } }, setTimeout: fn => fn()
     });
     return mod.exports;
@@ -43,7 +43,7 @@ function harness(iso = '2026-11-02T18:30:00Z') {
   const make = (extra = {}) => createManager({ db, getSocket: () => socket, mainGroupId: 'main', repGroupId: 'rep', clock: () => now, timers, scheduler: cron, ...extra });
   let manager = make();
   const add = (options = {}) => { const row = { id: rows.length + 1, name: 'Person', birthday: '2026-11-03', created_at: '2026-11-02 10:00:00', image_path: 'flyer.jpg', status: 'pending', ...options }; rows.push(row); return row; };
-  return { db, sql, rows, sends, jobs, intervals, timeouts, deleted, add, freshSocket,
+  return { db, sql, rows, sends, jobs, intervals, timeouts, deleted, errors, add, freshSocket,
     get manager() { return manager; }, get socket() { return socket; }, set socket(s) { socket = s; },
     get backups() { return backupCount; }, time: value => { now = new Date(value); },
     restart(extra) { manager.stop(); manager = make(extra); }, close() { manager.stop(); sql.close(); } };
@@ -101,6 +101,19 @@ test('20:59 disconnect and 21:03 reconnect recover preview using newest socket',
 test('expired preview is never sent after midnight',async()=>{
  const h=harness('2026-10-31T15:30:00Z');try{h.socket=null;await h.manager.check();h.socket=h.freshSocket();h.time('2026-10-31T18:30:00Z');await h.manager.check();assert.equal(h.sends.length,0);assert.equal(h.sql.prepare("SELECT state FROM delivery_runs WHERE kind='preview'").get().state,'expired');}finally{h.close();}
 });
+
+test('offline preview remains retryable with durable alerts without repeating error logs', async () => {
+  const h = harness('2026-12-06T15:30:00Z');
+  try {
+    h.socket = null;
+    for (let i = 0; i < 6; i++) await h.manager.check();
+    assert.equal(h.sends.length, 0); assert.equal(h.errors.length, 0);
+    assert.equal(h.sql.prepare("SELECT state FROM delivery_runs WHERE kind='preview'").get().state, 'retryable');
+    assert.ok(h.manager.health().unresolvedAlerts > 0);
+    h.socket = h.freshSocket(); await h.manager.check();
+    assert.equal(h.sends.length, 1); assert.equal(h.manager.health().unresolvedAlerts, 0);
+  } finally { h.close(); }
+});
 for(const birthday of ['2026-11-01','2027-01-01']) test(`midnight and recovery across boundary ${birthday}`,async()=>{
  const h=harness(new Date(Date.parse(birthday+'T00:00:00Z')-19800000).toISOString());try{
  h.add({birthday,created_at:'2026-10-30 00:00:00'});h.socket=null;await h.manager.check();assert.equal(h.sends.length,0);
@@ -139,13 +152,13 @@ test('restart converts in-progress send to ambiguous rather than resending',asyn
 });
 test('connection single flight, ten reconnects, stale events, logout, cleanup',async()=>{
  const sockets=[],pending=new Map();let count=0, ready=0;
- const timers={setTimeout(fn,delay){pending.set(fn,delay);return fn;},clearTimeout(fn){pending.delete(fn);}};
+ const timers={setTimeout(fn,delay){pending.set(fn,delay);return fn;},clearTimeout(fn){pending.delete(fn);},setInterval(){return {};},clearInterval(){}};
  const c=createConnectionManager({timers,loggedOutCode:401,onReady:()=>ready++,onMessage:()=>{},createSocket:async()=>{count++;const s={ev:new EventEmitter(),end(){}};sockets.push(s);return{socket:s,saveCreds(){}};}});
  await Promise.all([c.start(),c.start(),c.start()]);assert.equal(count,1);
  for(let i=0;i<10;i++) {const s=sockets.at(-1);s.ev.emit('connection.update',{connection:'open'});s.ev.emit('connection.update',{connection:'open'});assert.equal(c.getSocket(),s);
  s.ev.emit('connection.update',{connection:'close'});assert.equal(c.getSocket(),null);assert.equal(s.ev.eventNames().length,0);assert.equal(pending.size,1);
  const fn=pending.keys().next().value;pending.delete(fn);fn();await c.start();s.ev.emit('connection.update',{connection:'open'});assert.notEqual(c.getSocket(),s);}
- assert.equal(count,11);assert.equal(ready,10);
+ await Promise.resolve();assert.equal(count,11);assert.equal(ready,10);
  sockets.at(-1).ev.emit('connection.update',{connection:'close',lastDisconnect:{error:{output:{statusCode:401}}}});assert.equal(pending.size,0);await c.start();assert.equal(count,11);c.stop();
 });
 

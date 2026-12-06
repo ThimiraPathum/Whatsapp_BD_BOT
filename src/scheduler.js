@@ -113,7 +113,9 @@ async function sendDailyPreview(sock, repGroupId) {
       console.log(`[Scheduler] 🔔 Daily preview sent to Reps for ${tomorrowStr}.`);
       return true;
     } catch (err) {
-      console.error('[Scheduler] ⚠️ Error sending daily preview:', err.message);
+      // Retry/ambiguous transport outcomes are already recorded once in the
+      // durable scheduler alerts. Do not repeat them every reconciliation tick.
+      if (err.code !== 'PREVIEW_DEFERRED') console.error('[Scheduler] ⚠️ Error sending daily preview:', err.message);
       return false;
     }
 

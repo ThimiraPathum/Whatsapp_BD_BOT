@@ -236,7 +236,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => {
 app.get('/health', (req, res) => {
   const token = process.env.HEALTH_TOKEN;
   if (!token || req.headers.authorization !== 'Bearer ' + token) return res.sendStatus(401);
-  res.json(schedulerManager.health());
+  res.json({ ...schedulerManager.health(), connection: connection.health?.() });
 });
 
 // ─── Dispatch helper for Polls ────────────────────────────────────────────────

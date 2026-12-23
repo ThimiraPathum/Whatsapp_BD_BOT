@@ -15,9 +15,12 @@ function harness(iso = '2026-11-02T18:30:00Z') {
   const DateFake = class extends Date { constructor(...a) { super(...(a.length ? a : [now.getTime()])); } static now() { return now.getTime(); } };
   const db = { getDb: () => sql, isBotPaused: () => db.paused, paused: false,
     getPendingForToday: date => rows.filter(p => p.birthday === date && p.status === 'pending'),
+    listPending: () => rows.filter(p => p.status === 'pending'),
+    markMissed: id => db.getPostById(id).status = 'missed',
     getPostById: id => rows.find(p => p.id === id),
     markCompleted: id => db.getPostById(id).status = 'completed',
     markFailed: id => db.getPostById(id).status = 'failed',
+    getFormsNeedingFlyer: date => sql.prepare("SELECT * FROM form_submissions WHERE birthday=? AND status='pending_design'").all(date),
     backupDatabase: async () => { backupCount++; } };
   sql.exec('CREATE TABLE form_submissions(name TEXT,birthday TEXT,status TEXT)');
   const fakeFs = { existsSync: file => file !== 'missing.jpg', readFileSync: () => Buffer.from('image'), unlinkSync: file => deleted.push(file) };
@@ -37,7 +40,7 @@ function harness(iso = '2026-11-02T18:30:00Z') {
   const scheduler = load('scheduler.js', { 'node-cron': cron, fs: fakeFs, './database': db,
     './message-layout': require('../src/message-layout'),
     './rep-messages': { sendRepMessage: (s,c,m,o) => s.sendMessage(c,m,o) } });
-  const { createManager } = load('reliability.js', { fs: fakeFs, 'node-cron': cron, './scheduler': scheduler });
+  const { createManager } = load('reliability.js', { fs: fakeFs, 'node-cron': cron, './scheduler': scheduler, './missed-posts': require('../src/missed-posts') });
   const freshSocket = () => ({ ws: { isOpen: true }, sendMessage: async (chat, content) => { sends.push({ chat, content }); return { key: { id: `msg-${sends.length}` } }; } });
   socket = freshSocket();
   const make = (extra = {}) => createManager({ db, getSocket: () => socket, mainGroupId: 'main', repGroupId: 'rep', clock: () => now, timers, scheduler: cron, ...extra });
@@ -114,7 +117,7 @@ test('offline preview remains retryable with durable alerts without repeating er
     assert.equal(h.sends.length, 1); assert.equal(h.manager.health().unresolvedAlerts, 0);
   } finally { h.close(); }
 });
-for(const birthday of ['2026-11-01','2027-01-01']) test(`midnight and recovery across boundary ${birthday}`,async()=>{
+for(const birthday of ['2026-11-01','2027-01-01']) test(`midnight and reconnect within 12:00 AM across boundary ${birthday}`,async()=>{
  const h=harness(new Date(Date.parse(birthday+'T00:00:00Z')-19800000).toISOString());try{
  h.add({birthday,created_at:'2026-10-30 00:00:00'});h.socket=null;await h.manager.check();assert.equal(h.sends.length,0);
  h.socket=h.freshSocket();await h.manager.check();await h.manager.check();assert.equal(h.sends.length,1);assert.equal(h.rows[0].status,'completed');
@@ -128,17 +131,17 @@ test('manual and cron concurrency use one durable claim and clean image once',as
  }finally{h.close();}
 });
 test('ambiguous acceptance is not retried and image survives restart',async()=>{
- const h=harness();try{h.add();h.socket.sendMessage=async()=>{h.sends.push({});throw Error('timeout after acceptance');};
+ const h=harness();try{h.add();h.socket.sendMessage=async chat=>{h.sends.push({chat});throw Error('timeout after acceptance');};
  await h.manager.check();h.restart();h.socket=h.freshSocket();await h.manager.check();
- assert.equal(h.sends.length,1);assert.equal(h.deleted.length,0);assert.equal(h.sql.prepare("SELECT state FROM delivery_runs WHERE kind='birthday'").get().state,'ambiguous');
+ assert.deepEqual(h.sends.map(s=>s.chat),['main','rep']);assert.equal(h.deleted.length,0);assert.equal(h.sql.prepare("SELECT state FROM delivery_runs WHERE kind='birthday'").get().state,'ambiguous');
  }finally{h.close();}
 });
 test('missing image permanent failure and paused posts are never sent',async()=>{
- const h=harness();try{h.add({image_path:'missing.jpg'});h.db.paused=true;await h.manager.check();assert.equal(h.rows[0].status,'pending');h.db.paused=false;await h.manager.check();assert.equal(h.rows[0].status,'failed');assert.equal(h.sends.length,0);assert.equal(h.deleted.length,0);}finally{h.close();}
+ const h=harness();try{h.add({image_path:'missing.jpg'});h.db.paused=true;await h.manager.check();assert.equal(h.rows[0].status,'pending');h.db.paused=false;await h.manager.check();assert.equal(h.rows[0].status,'failed');assert.deepEqual(h.sends.map(s=>s.chat),['rep']);assert.equal(h.deleted.length,0);}finally{h.close();}
 });
 test('same-day uploads retain reaction approval; expired and historical birthdays are excluded',async()=>{
- const h=harness();try{h.add({created_at:'2026-11-02 18:30:00'});h.add({birthday:'2026-11-01'});await h.manager.check();assert.equal(h.sends.length,0);
- h.add();h.time('2026-11-02T21:00:00Z');await h.manager.check();assert.equal(h.sends.length,0);
+ const h=harness();try{h.add({created_at:'2026-11-02 18:30:00'});h.add({birthday:'2026-11-01'});await h.manager.check();assert.equal(h.sends.filter(s=>s.chat==='main').length,0);assert.equal(h.rows[0].status,'pending');
+ h.add();h.time('2026-11-02T21:00:00Z');await h.manager.check();assert.equal(h.sends.filter(s=>s.chat==='main').length,0);assert.equal(h.sends.filter(s=>s.chat==='rep').length,1);assert.deepEqual(h.rows.map(p=>p.status),['pending','missed','missed']);
  }finally{h.close();}
 });
 test('Sasini historical incident exclusion blocks even explicit manual delivery',async()=>{
@@ -148,7 +151,7 @@ test('backup once at 00:05 and never again after restart',async()=>{
  const h=harness('2026-11-02T18:34:00Z');try{await h.manager.check();assert.equal(h.backups,0);h.time('2026-11-02T18:35:00Z');await h.manager.check();await h.manager.check();h.restart();await h.manager.check();assert.equal(h.backups,1);}finally{h.close();}
 });
 test('restart converts in-progress send to ambiguous rather than resending',async()=>{
- const h=harness();try{h.add();h.sql.prepare("INSERT INTO delivery_runs(key,kind,state,updated_at) VALUES ('post:1','birthday','in_progress',?)").run('2026-11-02T18:30:00Z');h.restart();await h.manager.check();assert.equal(h.sends.length,0);assert.ok(h.manager.health().alerts.length);}finally{h.close();}
+ const h=harness();try{h.add();h.sql.prepare("INSERT INTO delivery_runs(key,kind,state,updated_at) VALUES ('post:1','birthday','in_progress',?)").run('2026-11-02T18:30:00Z');h.restart();await h.manager.check();assert.equal(h.sends.filter(s=>s.chat==='main').length,0);assert.ok(h.manager.health().alerts.length);}finally{h.close();}
 });
 test('connection single flight, ten reconnects, stale events, logout, cleanup',async()=>{
  const sockets=[],pending=new Map();let count=0, ready=0;
@@ -168,8 +171,28 @@ test('missing application acknowledgement remains ambiguous',async()=>{
 test('configured preview recovery closes earlier without sending late',async()=>{
  const h=harness('2026-10-31T15:30:00Z');try{h.restart({previewWindowMinutes:2});h.socket=null;await h.manager.check();h.socket=h.freshSocket();h.time('2026-10-31T15:33:00Z');await h.manager.check();assert.equal(h.sends.length,0);}finally{h.close();}
 });
-test('configured midnight recovery window rejects late automatic dispatch',async()=>{
- const h=harness();try{h.restart({dispatchWindowMinutes:1});h.add();h.socket=null;await h.manager.check();h.time('2026-11-02T18:32:00Z');h.socket=h.freshSocket();await h.manager.check();assert.equal(h.sends.length,0);}finally{h.close();}
+test('a connection that returns after 12:00 AM never dispatches automatically',async()=>{
+ const h=harness();try{h.add();h.socket=null;await h.manager.check();h.time('2026-11-02T18:31:00Z');h.socket=h.freshSocket();await h.manager.check();await h.manager.check();assert.deepEqual(h.sends.map(s=>s.chat),['rep']);assert.equal(h.rows[0].status,'missed');}finally{h.close();}
+});
+test('a post passed over during a blip is sent when WhatsApp returns in the middle of the same run', async () => {
+  const h = harness();
+  try {
+    for (const name of ['A', 'B', 'C']) h.add({ name });
+    const sent = [];
+    h.socket.sendMessage = async (chat, content) => {
+      sent.push(`${chat}:${/Birthday, (\w+)/.exec(content.caption)?.[1]}`);
+      if (sent.length === 2) void h.manager.check(); // What a reconnect does.
+      return { key: { id: String(sent.length) } };
+    };
+    let blip = false;
+    h.restart({ getSocket: () => {
+      if (h.rows[0].status === 'completed' && !blip) { blip = true; return null; }
+      return h.socket;
+    } });
+    await h.manager.check();
+    assert.deepEqual(sent, ['main:A', 'main:C', 'main:B']);
+    assert.deepEqual(h.rows.map(post => post.status), ['completed', 'completed', 'completed']);
+  } finally { h.close(); }
 });
 test('private admin digest is bounded to one per date after reconnection',async()=>{
  const h=harness();try{h.restart({adminAlertJid:'admin'});h.add({image_path:'missing.jpg'});h.socket=null;await h.manager.check();h.socket=h.freshSocket();await h.manager.check();await h.manager.check();assert.equal(h.sends.filter(s=>s.chat==='admin').length,1);}finally{h.close();}
@@ -200,7 +223,7 @@ test('a hung send times out, retains image and never retries even if late acknow
   const h = harness();
   try {
     h.add(); let accept;
-    h.socket.sendMessage = () => new Promise(resolve => { accept = resolve; });
+    h.socket.sendMessage = async chat => (chat === 'main' ? new Promise(resolve => { accept = resolve; }) : { key: { id: 'warning' } });
     const run = h.manager.check();
     const timeout = [...h.timeouts].find(([, delay]) => delay === 45000)[0];
     timeout(); await run;

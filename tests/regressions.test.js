@@ -19,7 +19,7 @@ function load(relativePath, dependencies) {
     __dirname: path.dirname(filename),
     require(name) {
       if (name === './rep-messages') return repMessages;
-      if (name === './message-layout') return require('../src/message-layout');
+      if (['./message-layout', './dates', './names', './missed-posts'].includes(name)) return require(`../src/${name.slice(2)}`);
       if (!(name in dependencies)) throw new Error(`Unexpected dependency: ${name}`);
       return dependencies[name];
     },
@@ -77,12 +77,13 @@ test('application routing preserves Rep commands, upload approval, reaction perm
     dotenv: { config() {} }, './src/safe-logging': { protectSessionLogs() {} },
     '@whiskeysockets/baileys': { DisconnectReason: { loggedOut: 401 }, downloadMediaMessage: async () => Buffer.from('fake') },
     '@hapi/boom': {}, 'qrcode-terminal': {}, fs: { existsSync: () => true, writeFileSync() {} }, path,
-    pino: () => ({}), './src/database': db, './src/reliability': { createManager: () => manager },
+    crypto: require('node:crypto'), pino: () => ({}), './src/database': db, './src/reliability': { createManager: () => manager },
     './src/connection-manager': { createConnectionManager: options => {
       callbacks = options; return { getSocket: () => socket, start: () => options.onReady(socket) };
     } },
     './src/commands': load('src/commands.js', { './database': db, fs: {} }),
     './src/vision': {}, express,
+    ...Object.fromEntries(['dates', 'incoming', 'telegram', 'alerts', 'form-api'].map(name => [`./src/${name}`, require(`../src/${name}`)])),
     './src/whatsapp-version': { createVersionResolver: () => ({ get: async () => [2, 3000, 1], invalidate() {} }) }
   };
   try {

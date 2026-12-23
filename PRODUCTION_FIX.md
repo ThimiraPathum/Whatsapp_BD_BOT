@@ -45,14 +45,15 @@ startup. A returned WhatsApp message ID is an application acknowledgement,
 not proof that every participant received/read the message.
 
 Automatic dispatch considers only the current local date and posts created
-before its midnight. Same-day uploads still require reaction approval. The
-default dispatch recovery window is midnight–02:00. Preview recovery is
+before its midnight. Same-day uploads still require reaction approval.
+Birthday posts start only while the clock shows 12:00 AM; later they are missed,
+never sent, and reported to the Rep Group once (see README). Preview recovery is
 21:00–midnight and never replays the previous evening. Successful preview and
 warning parts are tracked independently. Pause blocks birthday sends, while
 preview and backups retain their previous behavior.
 Successful preview cycles are also persisted, so reconciliation does not rerun
 their queries or emit misleading repeated success logs. Birthday dispatch keeps
-the original three-second pacing between posts and rechecks its recovery deadline.
+the original three-second pacing between posts and rechecks the time after any problem.
 
 The manually published **Sasini Hansika, 2026-11-01** record is explicitly
 excluded from resending. Other historical dates are never replayed. Old failed
@@ -68,7 +69,6 @@ assumes one process, matching the existing PM2 configuration.
 Optional `.env` settings (retain every existing setting):
 
 ```env
-DISPATCH_RECOVERY_MINUTES=120
 PREVIEW_RECOVERY_MINUTES=180
 HEALTH_TOKEN=<long-random-secret>
 ADMIN_ALERT_JID=<private-admin-WhatsApp-JID>
@@ -130,8 +130,7 @@ pm2 restart birthday-bot --update-env
 pm2 logs birthday-bot --lines 50 --nostream
 ```
 
-Startup may send current eligible birthdays inside the recovery window, or a
-valid evening preview. Review current pending records before approving startup.
+Startup sends birthdays only during 12:00 AM itself, or a valid evening preview. Review current pending records before approving startup.
 It will not replay historical birthdays, old failed entries or the excluded
 November 1 Sasini record.
 
@@ -176,8 +175,8 @@ COMMIT;
 ```
 
 Only after positively verifying NON-delivery may an operator reset the exact
-ledger entry to retryable; only current eligible dates inside recovery windows
-are automatic. Never bulk reset failed/ambiguous/history records. For expired
+ledger entry. A reset does not send anything: a missed post stays off the queue
+and is published by hand. Never bulk reset failed/ambiguous/history records. For expired
 birthdays, publish manually under administrator supervision. Never reset the
 Sasini incident exclusion.
 

@@ -3,6 +3,8 @@
 const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs'); // 👈 1. fs මොඩියුල් එක මෙහි එකතු කර ඇත
+const { monthDay, inYear } = require('./dates');
+const { sameName, samePerson } = require('./names');
 
 const DB_PATH = path.join(__dirname, '..', 'data', 'birthdays.db');
 
@@ -31,7 +33,7 @@ function initSchema() {
       name        TEXT    NOT NULL,
       birthday    TEXT    NOT NULL,          -- ISO date: YYYY-MM-DD
       image_path  TEXT    NOT NULL,
-      status      TEXT    NOT NULL DEFAULT 'pending',  -- pending | completed | failed
+      status      TEXT    NOT NULL DEFAULT 'pending',  -- pending | completed | failed | missed
       msg_id      TEXT,                     -- WhatsApp message ID of original upload
       chat_id     TEXT,                     -- Rep group chat ID
       created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
@@ -49,60 +51,76 @@ function initSchema() {
       status TEXT NOT NULL DEFAULT 'pending_design',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+    -- The prompt a rep reacts to when a flyer is for today. Kept here so a restart does not lose it.
+    CREATE TABLE IF NOT EXISTS approval_prompts (
+      message_id TEXT PRIMARY KEY,
+      post_id INTEGER NOT NULL,
+      message_key TEXT NOT NULL
+    );
 
     CREATE INDEX IF NOT EXISTS idx_birthday_status
       ON birthday_posts (birthday, status);
   `);
 
-  // Auto-sync existing posts: If a form submission matches an already existing post, mark it as designed.
-  getDb().exec(`
-    -- 1. Fix dirty dates (e.g., 2003-09-03T18:00:00.000Z -> 2003-09-03)
-    UPDATE form_submissions
-    SET birthday = substr(birthday, 1, 10)
-    WHERE birthday LIKE '%T%';
-
-    -- 2. Force the year to be the upcoming year (e.g. 2003 -> 2026 or 2027)
-    UPDATE form_submissions
-    SET birthday = 
-      CASE 
-        WHEN strftime('%m-%d', birthday) < strftime('%m-%d', 'now') 
-        THEN cast(strftime('%Y', 'now') + 1 as text) || '-' || strftime('%m-%d', birthday)
-        ELSE strftime('%Y', 'now') || '-' || strftime('%m-%d', birthday)
-      END
-    WHERE substr(birthday, 1, 4) != strftime('%Y', 'now') 
-      AND substr(birthday, 1, 4) != cast(strftime('%Y', 'now') + 1 as text);
-
-  `);
+  // Fix dirty dates left by early versions (e.g., 2003-09-03T18:00:00.000Z -> 2003-09-03)
+  getDb().exec("UPDATE form_submissions SET birthday = substr(birthday, 1, 10) WHERE birthday LIKE '%T%'");
   syncDesignStatuses();
 }
 
-// Use the same matching rule at startup and regardless of upload order.
+// ─── Forms and their flyers ──────────────────────────────────────────────────
+// A form is for one person's birthday every year, but a flyer is for one date.
+// Whether a flyer is missing is therefore always worked out for a given date,
+// so last year's flyer or a cancelled post never counts.
+
+const flyersBetween = (from, to) => getDb()
+  .prepare("SELECT * FROM birthday_posts WHERE birthday BETWEEN ? AND ? AND status != 'failed' ORDER BY birthday, id").all(from, to);
+
+const formsInYear = year => getDb().prepare('SELECT * FROM form_submissions ORDER BY id').all()
+  .filter(form => monthDay(form.birthday))
+  .map(form => ({ ...form, birthday: inYear(year, monthDay(form.birthday)) }));
+
+const belongsTo = (form, flyer) => form.birthday === flyer.birthday && samePerson(form.name, flyer.name);
+
+/** Forms with a birthday on this date and no flyer for it yet. */
+function getFormsNeedingFlyer(date) {
+  const flyers = flyersBetween(date, date);
+  return formsInYear(date.slice(0, 4)).filter(form => form.birthday === date && !flyers.some(flyer => belongsTo(form, flyer)));
+}
+
+/** Everything about one month (YYYY-MM): forms with a flyer, forms without, and flyers nobody sent a form for. */
+function getMonthReport(month) {
+  const flyers = flyersBetween(`${month}-01`, `${month}-31`);
+  const forms = formsInYear(month.slice(0, 4)).filter(form => form.birthday.startsWith(month))
+    .sort((a, b) => a.birthday.localeCompare(b.birthday));
+  const hasFlyer = form => flyers.some(flyer => belongsTo(form, flyer));
+  return {
+    designed: forms.filter(hasFlyer),
+    missing: forms.filter(form => !hasFlyer(form)),
+    withoutForm: flyers.filter(flyer => !forms.some(form => belongsTo(form, flyer))),
+  };
+}
+
+// The status column shows whether the date stored on the form has a flyer.
+// It is there for people reading the database; reports use the functions above.
 function syncDesignStatuses() {
-  getDb().exec(`
-    UPDATE form_submissions 
-    SET status = 'designed' 
-    WHERE status = 'pending_design' 
-    AND EXISTS (
-      SELECT 1 FROM birthday_posts 
-      WHERE birthday_posts.birthday = form_submissions.birthday
-      AND (
-        birthday_posts.name = form_submissions.name OR
-        form_submissions.name LIKE (
-          CASE 
-            WHEN instr(birthday_posts.name, ' ') > 0 
-            THEN substr(birthday_posts.name, 1, instr(birthday_posts.name, ' ') - 1) 
-            ELSE birthday_posts.name 
-          END
-        ) || '%'
-      )
-    );
-  `);
+  const flyers = getDb().prepare('SELECT name, birthday FROM birthday_posts').all();
+  const update = getDb().prepare('UPDATE form_submissions SET status = ? WHERE id = ?');
+  for (const form of getDb().prepare('SELECT id, name, birthday, status FROM form_submissions').all()) {
+    const status = flyers.some(flyer => belongsTo(form, flyer)) ? 'designed' : 'pending_design';
+    if (status !== form.status) update.run(status, form.id);
+  }
 }
 
 // ─── Form Submissions ────────────────────────────────────────────────────────
 
+/** The same person's form, whichever year it was sent in. */
+function findFormSubmission({ name, birthday }) {
+  return getDb().prepare('SELECT * FROM form_submissions WHERE substr(birthday, 6, 5) = ?').all(birthday.slice(5))
+    .find(form => sameName(form.name, name));
+}
+
 function insertFormSubmission({ name, birthday, photoUrl }) {
-  const existing = getDb().prepare('SELECT id FROM form_submissions WHERE name = ? AND birthday = ?').get(name, birthday);
+  const existing = findFormSubmission({ name, birthday });
   if (existing) {
     syncDesignStatuses();
     return existing.id; // Avoid duplicates and repair stale pending status.
@@ -114,36 +132,6 @@ function insertFormSubmission({ name, birthday, photoUrl }) {
   const info = stmt.run(name, birthday, photoUrl);
   syncDesignStatuses();
   return info.lastInsertRowid;
-}
-
-function getFormSubmissionsByMonth(monthString) {
-  // monthString format: '-MM-' e.g., '-10-'
-  return getDb().prepare(
-    "SELECT * FROM form_submissions WHERE birthday LIKE ? ORDER BY strftime('%m-%d', birthday) ASC"
-  ).all(`%${monthString}%`);
-}
-
-function getManualAdditionsByMonth(monthString) {
-  // Find scheduled posts that are NOT linked to any form submission
-  return getDb().prepare(`
-    SELECT * FROM birthday_posts 
-    WHERE birthday LIKE ? 
-    AND NOT EXISTS (
-      SELECT 1 FROM form_submissions 
-      WHERE form_submissions.birthday = birthday_posts.birthday 
-      AND (
-        form_submissions.name = birthday_posts.name OR
-        birthday_posts.name LIKE (
-          CASE 
-            WHEN instr(form_submissions.name, ' ') > 0 
-            THEN substr(form_submissions.name, 1, instr(form_submissions.name, ' ') - 1) 
-            ELSE form_submissions.name 
-          END
-        ) || '%'
-      )
-    )
-    ORDER BY strftime('%m-%d', birthday) ASC
-  `).all(`%${monthString}%`);
 }
 
 function clearFormSubmissions() {
@@ -205,16 +193,19 @@ function markFailed(id) {
 }
 
 /**
+ * Take a post that did not go out in time off the queue. It is never sent later.
+ */
+function markMissed(id) {
+  getDb()
+    .prepare(`UPDATE birthday_posts SET status = 'missed' WHERE id = ? AND status = 'pending'`)
+    .run(id);
+}
+
+/**
  * Check whether an identical post is already scheduled (dedup guard).
  */
 function postExists({ name, birthday }) {
-  const row = getDb()
-    .prepare(
-      `SELECT id FROM birthday_posts
-       WHERE name = ? AND birthday = ? AND status = 'pending'`
-    )
-    .get(name, birthday);
-  return !!row;
+  return getPendingForToday(birthday).some(post => sameName(post.name, name));
 }
 
 /**
@@ -240,11 +231,16 @@ function cancelPost(id) {
     const delivery = getDb().prepare('SELECT state FROM delivery_runs WHERE key=?').get(`post:${id}`);
     if (delivery && ['in_progress', 'ambiguous', 'completed'].includes(delivery.state)) return 0;
   }
-  return getDb()
+  const changes = getDb()
     .prepare(
       `DELETE FROM birthday_posts WHERE id = ? AND status = 'pending'`
     )
     .run(id).changes;
+  if (changes) {
+    getDb().prepare('DELETE FROM approval_prompts WHERE post_id = ?').run(id);
+    syncDesignStatuses(); // That birthday needs a flyer again.
+  }
+  return changes;
 }
 
 /**
@@ -254,6 +250,18 @@ function getPostById(id) {
   return getDb()
     .prepare(`SELECT * FROM birthday_posts WHERE id = ?`)
     .get(id);
+}
+
+/**
+ * Remember which message a rep must react to before a same-day post is sent.
+ */
+function saveApprovalPrompt(messageKey, postId) {
+  getDb().prepare('INSERT OR REPLACE INTO approval_prompts VALUES (?, ?, ?)').run(messageKey.id, postId, JSON.stringify(messageKey));
+}
+
+function getApprovalPrompt(messageId) {
+  const row = getDb().prepare('SELECT * FROM approval_prompts WHERE message_id = ?').get(messageId);
+  return row && { postId: row.post_id, messageKey: JSON.parse(row.message_key) };
 }
 
 /**
@@ -314,6 +322,7 @@ module.exports = {
   getPendingForToday,
   markCompleted,
   markFailed,
+  markMissed,
   postExists,
   listPending,
   cancelPost,
@@ -321,8 +330,11 @@ module.exports = {
   backupDatabase,
   isBotPaused,
   setBotPaused,
+  saveApprovalPrompt,
+  getApprovalPrompt,
+  findFormSubmission,
   insertFormSubmission,
-  getFormSubmissionsByMonth,
-  getManualAdditionsByMonth,
+  getFormsNeedingFlyer,
+  getMonthReport,
   clearFormSubmissions,
 };

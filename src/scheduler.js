@@ -53,6 +53,7 @@ async function sendBirthdayPost(sock, mainGroupId, post) {
   if (post.image_path && post.image_path !== 'text-mode' && fs.existsSync(post.image_path)) {
     return await sock.sendMessage(mainGroupId, {
       image: fs.readFileSync(post.image_path),
+      mimetype: /\.png$/i.test(post.image_path) ? 'image/png' : 'image/jpeg',
       caption,
     });
   } else {
@@ -93,8 +94,7 @@ async function sendDailyPreview(sock, repGroupId) {
       await sendRepMessage(sock, repGroupId, { text: msg });
 
       // Check if there are any Google Form submissions for tomorrow that are NOT designed yet
-      const tomorrowMonthDay = tomorrowStr.substring(5); // e.g. '09-27'
-      const pendingSubmissions = db.getDb().prepare("SELECT * FROM form_submissions WHERE birthday LIKE ? AND status = 'pending_design'").all(`%-${tomorrowMonthDay}`);
+      const pendingSubmissions = db.getFormsNeedingFlyer(tomorrowStr);
       
       if (pendingSubmissions.length > 0) {
         // Add a 2-second delay so WhatsApp doesn't block the second message for being too fast

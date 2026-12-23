@@ -4,6 +4,8 @@ const { sendRepMessage } = require('./rep-messages');
 const { card, formatDate, postDetails, SEPARATOR } = require('./message-layout');
 
 const db = require('./database');
+const { localDate, addDays } = require('./dates');
+const { shortReason } = require('./missed-posts');
 const fs = require('fs');
 const TIMEZONE = process.env.TIMEZONE || 'Asia/Colombo';
 const TIMEZONE_LABEL = TIMEZONE === 'Asia/Colombo' ? 'ශ්‍රී ලංකා වේලාවෙන්' : TIMEZONE;
@@ -14,9 +16,10 @@ const TIMEZONE_LABEL = TIMEZONE === 'Asia/Colombo' ? 'ශ්‍රී ලංක�
  * @param {string} chatId
  * @param {string} text
  * @param {Function} dispatchNowFunction
+ * @param {{ delivery?: object, isAdmin?: () => Promise<boolean> }} options delivery is the scheduler manager
  */
-async function handleCommand(sock, chatId, text, dispatchNowFunction) {
-  const parts = text.split(' ');
+async function handleCommand(sock, chatId, text, dispatchNowFunction, { delivery, isAdmin = async () => false } = {}) {
+  const parts = text.trim().split(/\s+/);
   const cmd = parts[0].toLowerCase();
 
   switch (cmd) {
@@ -27,7 +30,7 @@ async function handleCommand(sock, chatId, text, dispatchNowFunction) {
 
     case '/list':
     case '/pending':
-      await listPendingPosts(sock, chatId);
+      await listPendingPosts(sock, chatId, delivery);
       break;
 
     case '/cancel':
@@ -53,7 +56,7 @@ async function handleCommand(sock, chatId, text, dispatchNowFunction) {
       {
         const msgKey = await sendRepMessage(sock, chatId, { text: card('⏳ උපන්දින පෝස්ටු යවමින් පවතී', 'අද රාත්‍රී 12:00 ට නියමිත පෝස්ටු දැන් Main Group එකට යවමින් පවතී…') });
         if (dispatchNowFunction) {
-          const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000).toLocaleDateString('en-CA', { timeZone: TIMEZONE });
+          const tomorrow = addDays(localDate(new Date(), TIMEZONE), 1);
           const count = await dispatchNowFunction(tomorrow);
           await sendRepMessage(sock, chatId, { text: card('✅ යැවීමේ පරීක්ෂාව අවසන්', `📅 ${formatDate(tomorrow)}\n📤 *Main Group එකට යැවූ පෝස්ටු · ${count || 0}*`, 'සාර්ථකව යැවූ පෝස්ටු රාත්‍රී 12:00 ට නැවත යැවෙන්නේ නැත.\nයැවීමට ඉතිරි පෝස්ටු බැලීමට: `/list`'), edit: msgKey.key });
         } else {
@@ -68,6 +71,14 @@ async function handleCommand(sock, chatId, text, dispatchNowFunction) {
       break;
 
     case '/clear-form':
+      if (!await isAdmin()) {
+        await sendRepMessage(sock, chatId, { text: card('🔒 Group admin කෙනෙකුට පමණයි', 'සියලු Form සටහන් ඉවත් කළ හැක්කේ මෙම group එකේ admin කෙනෙකුට පමණි.\nකිසිවක් ඉවත් කර නැත.') });
+        return;
+      }
+      try { await db.backupDatabase(); } catch {
+        await sendRepMessage(sock, chatId, { text: card('⚠️ Form සටහන් ඉවත් කළේ නැත', 'පළමුව backup එකක් ගැනීමට නොහැකි විය. කිසිවක් ඉවත් කර නැත.') });
+        return;
+      }
       db.clearFormSubmissions();
       await sendRepMessage(sock, chatId, { text: card('🧹 Form සටහන් ඉවත් කළා', 'නිම කළ ෆ්ලයර්වලට අදාළ සටහන් ඇතුළුව සියලු Form සටහන් ඉවත් කළා.\nඋපන්දින පෝස්ටු ඉවත් කර නැත.', 'දැන් Google Sheet එකෙන් Form දත්ත නැවත sync කළ හැක.') });
       break;
@@ -97,24 +108,30 @@ async function showHelpMenu(sock, chatId) {
   await sendRepMessage(sock, chatId, { text: menu });
 }
 
-async function listPendingPosts(sock, chatId) {
+async function listPendingPosts(sock, chatId, delivery) {
+  const missed = delivery?.missedPosts?.() || [];
   const pending = db.listPending();
-  
-  if (pending.length === 0) {
+
+  if (pending.length === 0 && missed.length === 0) {
     await sendRepMessage(sock, chatId, { text: card('📋 යැවීමට නියමිත පෝස්ටු', 'යැවීමට ඉතිරි පෝස්ටු නැත.', 'අලුත් පෝස්ටුවක් ඇතුළත් කිරීමට උපන්දින ෆ්ලයර් එක upload කරන්න.') });
     return;
   }
 
+  const missedSection = missed.length > 0 && [
+    `${SEPARATOR}\n*⚠️ නොයැවුණු හෝ තහවුරු නැති පෝස්ටු · ${missed.length}*\nමේවා ස්වයංක්‍රීයව යැවෙන්නේ නැත. Main Group එක බලා අවශ්‍ය නම් manually යවන්න.`,
+    ...missed.map(p => `${postDetails(p.name, p.birthday, p.id)}\n❗ ${shortReason(p.reason)}`)
+  ].join('\n\n');
   const msg = card('📋 යැවීමට නියමිත පෝස්ටු',
     `*යැවීමට ඉතිරි · ${pending.length}*`,
     ...pending.map(p => postDetails(p.name, p.birthday, p.id)),
-    `🕛 උපන්දිනයේ 12:00 AM · ${TIMEZONE_LABEL}\nපෝස්ටුවක් ඉවත් කිරීමට: \`/cancel [ID]\``
+    `🕛 උපන්දිනයේ 12:00 AM · ${TIMEZONE_LABEL}\nපෝස්ටුවක් ඉවත් කිරීමට: \`/cancel [ID]\``,
+    missedSection
   );
   await sendRepMessage(sock, chatId, { text: msg });
 }
 
 async function showTonightBirthdays(sock, chatId) {
-  const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000).toLocaleDateString('en-CA', { timeZone: TIMEZONE });
+  const tomorrow = addDays(localDate(new Date(), TIMEZONE), 1);
   const todaysPosts = db.getPendingForToday(tomorrow);
 
   if (todaysPosts.length === 0) {
@@ -160,32 +177,24 @@ async function cancelPost(sock, chatId, idStr) {
 }
 
 async function showDesignStatus(sock, chatId, argMonth) {
-  let targetMonth = argMonth;
-  const now = new Date();
-  
-  if (!targetMonth || targetMonth === 'this') {
-    targetMonth = String(now.getMonth() + 1).padStart(2, '0');
-  } else if (targetMonth === 'next') {
-    targetMonth = String((now.getMonth() + 2) % 12 || 12).padStart(2, '0');
-  } else {
-    targetMonth = String(parseInt(targetMonth, 10)).padStart(2, '0');
-  }
+  const today = localDate(new Date(), TIMEZONE);
+  const [thisYear, thisMonth] = today.split('-').map(Number);
+  const choice = String(argMonth || 'this').toLowerCase();
+  const month = choice === 'this' ? thisMonth : choice === 'next' ? thisMonth % 12 + 1 : /^\d{1,2}$/.test(choice) ? Number(choice) : 0;
 
-  if (targetMonth === 'NaN' || targetMonth.length !== 2) {
+  if (month < 1 || month > 12) {
     return await sendRepMessage(sock, chatId, { text: card('⚠️ මාසය නිවැරදිව සඳහන් කරන්න', 'මේ මාසයට `/status`, ලබන මාසයට `/status next`, හෝ ඔක්තෝබර් මාසයට `/status 10` භාවිත කරන්න.') });
   }
 
+  // A month that has already gone by means the next one, since its flyers are still to be made.
+  const year = month < thisMonth ? thisYear + 1 : thisYear;
   const monthNames = ['ජනවාරි', 'පෙබරවාරි', 'මාර්තු', 'අප්‍රේල්', 'මැයි', 'ජූනි', 'ජූලි', 'අගෝස්තු', 'සැප්තැම්බර්', 'ඔක්තෝබර්', 'නොවැම්බර්', 'දෙසැම්බර්'];
-  const monthName = monthNames[Number(targetMonth) - 1] || `${targetMonth}`;
-  const submissions = db.getFormSubmissionsByMonth(`-${targetMonth}-`);
-  const manuals = db.getManualAdditionsByMonth(`-${targetMonth}-`);
+  const monthName = `${year} ${monthNames[month - 1]}`;
+  const { designed, missing: pending, withoutForm: manuals } = db.getMonthReport(`${year}-${String(month).padStart(2, '0')}`);
 
-  if (submissions.length === 0 && manuals.length === 0) {
+  if (designed.length + pending.length + manuals.length === 0) {
     return await sendRepMessage(sock, chatId, { text: card(`📊 ${monthName} මාසයේ උපන්දින`, 'මෙම මාසයට Form සටහන් හෝ උපන්දින පෝස්ටු හමු නොවීය.') });
   }
-
-  const designed = submissions.filter(s => s.status === 'designed');
-  const pending = submissions.filter(s => s.status === 'pending_design');
 
   const entries = rows => rows.map(s => {
     const shortDate = formatDate(s.birthday).replace(/ \d{4}$/, '');

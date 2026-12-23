@@ -23,6 +23,7 @@ const { Boom } = require('@hapi/boom');
 const qrcode = require('qrcode-terminal');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const pino = require('pino');
 
 const db = require('./src/database');
@@ -31,97 +32,58 @@ const { createConnectionManager } = require('./src/connection-manager');
 const { createVersionResolver } = require('./src/whatsapp-version');
 const { handleCommand } = require('./src/commands');
 const { extractBirthdayDetails } = require('./src/vision');
+const { localDate, isRealDate, daysBetween, monthDay, nearestDate } = require('./src/dates');
+const { unwrap, pictureOf, isOtherPicture, textOf, plainEmoji, isGroupAdmin } = require('./src/incoming');
+const { createTelegram } = require('./src/telegram');
+const { createAlerter } = require('./src/alerts');
+const { createFormHandler } = require('./src/form-api');
 
 // ─── Uptime Monitor & Health Check Server ───────────────────────────────────
 const express = require('express');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.use(express.json({ limit: '50mb' }));
+app.use(express.json({ limit: '100kb' })); // A form is a name, a date and a link.
 
 app.get('/ping', (req, res) => {
   res.send('pong');
 });
 
-app.post('/api/submit-form', async (req, res) => {
-  try {
-    let { name, birthday, photoUrl } = req.body;
-    if (!name || !birthday || !photoUrl) {
-      return res.status(400).json({ error: 'Missing required fields' });
-    }
-
-    // Clean dirty dates (e.g., 2003-09-03T18:00:00.000Z -> 2003-09-03)
-    if (birthday.includes('T')) {
-      birthday = birthday.split('T')[0];
-    }
-    
-    // Ensure the year is the upcoming year
-    const now = new Date();
-    const parts = birthday.split('-');
-    if (parts.length === 3) {
-      const month = parseInt(parts[1], 10) - 1;
-      const day = parseInt(parts[2], 10);
-      let upcomingYear = now.getFullYear();
-      if (new Date(upcomingYear, month, day) < now) {
-        upcomingYear += 1;
-      }
-      birthday = `${upcomingYear}-${parts[1]}-${parts[2]}`;
-    }
-
-    db.insertFormSubmission({ name, birthday, photoUrl });
-    
-    // Check if it's the current month to send an alert
-    const currentMonth = new Date().toISOString().split('-')[1]; // '09'
-    const submissionMonth = birthday.split('-')[1];
-
-    if (submissionMonth === currentMonth && connection.getSocket() && process.env.REP_GROUP_ID) {
-      const alertMsg = card('📥 අලුත් උපන්දින Form එකක් ලැබුණා', postDetails(name, birthday), '*මේ මාසයේ උපන්දිනයකි*\nහැකි ඉක්මනින් ෆ්ලයර් එක නිර්මාණය කර upload කරන්න.', `📷 *ඡායාරූපය*\n${photoUrl}`);
-      await sendRepMessage(connection.getSocket(), process.env.REP_GROUP_ID, { text: alertMsg });
-    }
-
-    res.json({ success: true });
-  } catch (err) {
-    console.error('[Web] Form submission error:', err);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
+const FORM_SECRET = process.env.FORM_SECRET?.trim();
+if (!FORM_SECRET) console.warn('[Web] FORM_SECRET is not set, so new forms are refused');
+app.post('/api/submit-form', createFormHandler({ db, secret: FORM_SECRET, timezone: process.env.TIMEZONE || 'Asia/Colombo',
+  onNewForm: async ({ name, birthday, photoUrl }) => {
+    if (!connection.getSocket()) return;
+    const alertMsg = card('📥 අලුත් උපන්දින Form එකක් ලැබුණා', postDetails(name, birthday), '*මේ මාසයේ උපන්දිනයකි*\nහැකි ඉක්මනින් ෆ්ලයර් එක නිර්මාණය කර upload කරන්න.', `📷 *ඡායාරූපය*\n${photoUrl}`);
+    await sendRepMessage(connection.getSocket(), REP_GROUP_ID, { text: alertMsg });
+  } }));
 
 app.listen(PORT, () => {
   console.log(`[Monitor] Uptime server running on port ${PORT}`);
 });
 
-// ─── Global Error Handlers (WhatsApp Crash Alerts) ──────────────────────────
+// ─── Global Error Handlers (Crash Alerts) ───────────────────────────────────
 let globalSock = null; // Used to send crash messages
+const telegram = createTelegram({ token: process.env.TELEGRAM_BOT_TOKEN?.trim(), chatId: process.env.TELEGRAM_CHAT_ID?.trim() });
 
-process.on('uncaughtException', async (err) => {
-  console.error('[Fatal Error] Uncaught exception; process will exit');
-  if (globalSock && REP_GROUP_ID) {
-    try {
-      await sendRepMessage(globalSock, REP_GROUP_ID, {
-        text: card('🚨 Bot ක්‍රියාකාරීත්වයේ දෝෂයක්', 'බරපතළ දෝෂයක් නිසා Bot නතර වෙමින් පවතී.', `*දෝෂය*\n${err.message}`, 'පරිපාලකයා දැනුවත් කරන්න. Server logs පරීක්ෂා කළ යුතුය. ස්වයංක්‍රීය restart සකසා ඇත්නම් PM2 මඟින් නැවත ආරම්භ වේ.')
-      });
-    } catch (e) {
-      console.error('[Fatal Error] Could not send WhatsApp crash alert:', e.message);
-    }
+let crashing = false;
+async function crash(kind, reason) {
+  if (crashing) return;
+  crashing = true;
+  console.error(`[Fatal Error] ${kind}; process will exit:`, reason);
+  const message = reason instanceof Error ? reason.message : String(reason);
+  const alerts = [telegram.send(`🚨 Birthday Bot දෝෂයක් නිසා නතර වෙමින් පවතී\n\n${message}\n\nPM2 මඟින් නැවත ආරම්භ විය යුතුය. Server logs පරීක්ෂා කරන්න.`)];
+  if (globalSock) {
+    alerts.push(sendRepMessage(globalSock, REP_GROUP_ID, {
+      text: card('🚨 Bot ක්‍රියාකාරීත්වයේ දෝෂයක්', 'බරපතළ දෝෂයක් නිසා Bot නතර වෙමින් පවතී.', `*දෝෂය*\n${message}`, 'පරිපාලකයා දැනුවත් කරන්න. Server logs පරීක්ෂා කළ යුතුය. ස්වයංක්‍රීය restart සකසා ඇත්නම් PM2 මඟින් නැවත ආරම්භ වේ.')
+    }));
   }
+  // A dying process must not wait forever for a dead connection.
+  await Promise.race([Promise.allSettled(alerts), new Promise(resolve => setTimeout(resolve, 10000))]);
   process.exit(1);
-});
-
-process.on('unhandledRejection', async (reason, promise) => {
-  console.error('[Fatal Error] Unhandled rejection; process will exit');
-  if (globalSock && REP_GROUP_ID) {
-    try {
-      // Stringify reason to avoid object [Object object]
-      const reasonText = reason instanceof Error ? reason.message : String(reason);
-      await sendRepMessage(globalSock, REP_GROUP_ID, {
-        text: card('🚨 Bot ක්‍රියාකාරීත්වයේ දෝෂයක්', 'හැසිරවිය නොහැකි දෝෂයක් නිසා Bot නතර වෙමින් පවතී.', `*හේතුව*\n${reasonText}`, 'පරිපාලකයා දැනුවත් කරන්න. Server logs පරීක්ෂා කළ යුතුය. ස්වයංක්‍රීය restart සකසා ඇත්නම් PM2 මඟින් නැවත ආරම්භ වේ.')
-      });
-    } catch (e) {
-      console.error('[Fatal Error] Could not send WhatsApp crash alert:', e.message);
-    }
-  }
-  process.exit(1);
-});
+}
+process.on('uncaughtException', err => crash('Uncaught exception', err));
+process.on('unhandledRejection', reason => crash('Unhandled rejection', reason));
 
 // ─── Config validation ────────────────────────────────────────────────────────
 
@@ -135,9 +97,6 @@ if (missing.length) {
 const REP_GROUP_ID = process.env.REP_GROUP_ID.trim();
 const MAIN_GROUP_ID = process.env.MAIN_GROUP_ID.trim();
 const TIMEZONE = process.env.TIMEZONE || 'Asia/Colombo';
-
-const reactionCache = new Map(); // Cache for reaction messages
-
 
 // ─── Caption Builder Helper ───────────────────────────────────────────────────
 
@@ -187,33 +146,10 @@ const connection = createConnectionManager({
       // Handle emoji reactions for urgent dispatches
       if (msg.message?.reactionMessage) {
         if (msg.key.remoteJid !== REP_GROUP_ID || msg.key.fromMe) continue;
-        const reaction = msg.message.reactionMessage;
-        const reactedMsgId = reaction.key.id;
-        const emoji = reaction.text;
-
-        const reactionData = reactionCache.get(reactedMsgId);
-        if (reactionData) {
-          if (emoji === '👍') {
-            console.log(`[Bot] Reaction approved for ID: ${reactionData.postId}`);
-            reactionCache.delete(reactedMsgId);
-            await dispatchApprovedPost(sock, reactionData.postId, msg.key.remoteJid, reactionData.originalKey);
-          } else if (emoji === '❌') {
-            console.log(`[Bot] Reaction canceled for ID: ${reactionData.postId}`);
-            reactionCache.delete(reactedMsgId);
-            
-            const post = db.getPostById(reactionData.postId);
-            if (!db.cancelPost(reactionData.postId)) continue;
-            if (post && post.image_path && fs.existsSync(post.image_path)) {
-              try { fs.unlinkSync(post.image_path); } catch (e) {}
-            }
-            const deletedMsg = card('🗑️ පෝස්ටුව අවලංගු කළා', postDetails(post ? post.name : 'නම නොදනී', post?.birthday, reactionData.postId), 'යැවීමේ ලැයිස්තුවෙන් ඉවත් කළා. මෙම පෝස්ටුව යැවෙන්නේ නැත.');
-            
-            if (reactionData.originalKey) {
-              await sendRepMessage(sock, msg.key.remoteJid, { text: deletedMsg, edit: reactionData.originalKey });
-            } else {
-              await sendRepMessage(sock, msg.key.remoteJid, { text: deletedMsg });
-            }
-          }
+        try {
+          await handleReaction(msg.message.reactionMessage);
+        } catch (err) {
+          console.error('[Bot] Unhandled error in reaction handler:', err);
         }
         continue; // Skip further processing for reactions
       }
@@ -230,12 +166,13 @@ const schedulerManager = createManager({ db, getSocket: connection.getSocket,
   mainGroupId: MAIN_GROUP_ID, repGroupId: REP_GROUP_ID, timezone: TIMEZONE,
   adminAlertJid: process.env.ADMIN_ALERT_JID?.trim(),
   updateNoticeAt: process.env.UPDATE_NOTICE_AT?.trim(),
-  dispatchWindowMinutes: Number(process.env.DISPATCH_RECOVERY_MINUTES || 120),
   previewWindowMinutes: Number(process.env.PREVIEW_RECOVERY_MINUTES || 180) });
 global.__dispatchNow = schedulerManager.dispatchTodaysPosts;
-async function startBot() { schedulerManager.start(); await connection.start(); }
+const alerter = telegram.configured ? createAlerter({ db, send: telegram.send, connectionHealth: connection.health }) : null;
+if (!alerter) console.warn('[Alerts] Telegram is not set up, so nobody is told when WhatsApp disconnects');
+async function startBot() { schedulerManager.start(); alerter?.start(); await connection.start(); }
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => {
-  schedulerManager.stop(); connection.stop();
+  schedulerManager.stop(); alerter?.stop(); connection.stop();
   await Promise.race([schedulerManager.drain(), new Promise(resolve => setTimeout(resolve, 5000))]);
   process.exit(0);
 });
@@ -245,6 +182,28 @@ app.get('/health', (req, res) => {
   if (!token || req.headers.authorization !== 'Bearer ' + token) return res.sendStatus(401);
   res.json({ ...schedulerManager.health(), connection: connection.health?.() });
 });
+
+// ─── Reactions to a same-day post ─────────────────────────────────────────────
+
+async function handleReaction(reaction) {
+  const prompt = db.getApprovalPrompt(reaction.key.id);
+  const post = prompt && db.getPostById(prompt.postId);
+  if (!post || post.status !== 'pending') return;
+  const emoji = plainEmoji(reaction.text);
+
+  if (emoji === '👍') {
+    console.log(`[Bot] Reaction approved for ID: ${post.id}`);
+    await dispatchApprovedPost(sock, post.id, REP_GROUP_ID, prompt.messageKey);
+  } else if (emoji === '❌') {
+    console.log(`[Bot] Reaction canceled for ID: ${post.id}`);
+    if (!db.cancelPost(post.id)) return;
+    if (post.image_path && fs.existsSync(post.image_path)) {
+      try { fs.unlinkSync(post.image_path); } catch (e) {}
+    }
+    const deletedMsg = card('🗑️ පෝස්ටුව අවලංගු කළා', postDetails(post.name, post.birthday, post.id), 'යැවීමේ ලැයිස්තුවෙන් ඉවත් කළා. මෙම පෝස්ටුව යැවෙන්නේ නැත.');
+    await sendRepMessage(sock, REP_GROUP_ID, { text: deletedMsg, edit: prompt.messageKey });
+  }
+}
 
 // ─── Dispatch helper for Polls ────────────────────────────────────────────────
 
@@ -262,8 +221,11 @@ async function dispatchApprovedPost(sock, postId, repChatId, editKey = null) {
       await sendRepMessage(sock, repChatId, { text: dispatchMsg });
     }
   } catch (err) {
+    // Two reps can approve at the same moment; the other one may have just sent it.
+    // An uncertain result gets its own warning. Only a post still waiting can be approved again.
+    if (db.getPostById(postId)?.status !== 'pending' || schedulerManager.isUncertain(postId)) return;
     console.error('[Bot] Poll dispatch failed:', err);
-    const failureMsg = card('⚠️ යැවීම තහවුරු කළ නොහැක', `🆔 Post #${postId}`, 'දැන්ම යැවීම සම්පූර්ණ වූ බව තහවුරු කළ නොහැක. නැවත උත්සාහ කිරීමට පෙර පෝස්ටුවේ තත්ත්වය සහ connection එක පරීක්ෂා කරන්න.', 'යැවීමට ඉතිරි පෝස්ටු බැලීමට: `/list`');
+    const failureMsg = card('⚠️ පෝස්ටුව තවම යවා නැත', postDetails(post.name, post.birthday, postId), db.isBotPaused() ? 'Bot එක තාවකාලිකව නවතා ඇත. පළමුව `/resume` භාවිත කරන්න.' : 'WhatsApp සම්බන්ධතාවය නොතිබුණි.', 'නැවත උත්සාහ කිරීමට 👍 ඉවත් කර නැවත react කරන්න, නැතහොත් පෝස්ටුව manually යවන්න.');
     if (editKey) {
       await sendRepMessage(sock, repChatId, { text: failureMsg, edit: editKey });
     } else {
@@ -272,41 +234,73 @@ async function dispatchApprovedPost(sock, postId, repChatId, editKey = null) {
   }
 }
 
+// ─── Dates on flyers ──────────────────────────────────────────────────────────
+
+// Flyers often show no year, and the AI then fills in the current one. Keep a
+// date that is coming up; otherwise take the occurrence closest to today.
+function flyerDate(value, today) {
+  if (isRealDate(value) && value >= today && daysBetween(today, value) <= 366) return value;
+  return monthDay(value) ? nearestDate(value, today) : value;
+}
+
+/** Why a post with this date would never be sent, or null when the date is fine. */
+function dateProblem(birthday, today) {
+  const retry = '*ඊළඟ පියවර*\nනිවැරදි දිනය සමඟ ෆ්ලයර් එක නැවත upload කරන්න:\n`/add Kasun Perera | 2027-01-20`';
+  if (!isRealDate(birthday)) {
+    return card('⚠️ දිනය වැරදියි', `\`${birthday}\` යනු වලංගු දිනයක් නොවේ. පෝස්ටුව ඇතුළත් කර නැත.`, 'දිනය YYYY-MM-DD ආකාරයට සඳහන් කරන්න.', retry);
+  }
+  if (birthday < today) {
+    return card('⚠️ මෙම දිනය දැනටමත් පසු වී ඇත', `📅 ${formatDate(birthday)}`, 'පෝස්ටුව ඇතුළත් කර නැත.', retry);
+  }
+  if (daysBetween(today, birthday) > 366) {
+    return card('⚠️ වර්ෂය පරීක්ෂා කරන්න', `📅 ${formatDate(birthday)}`, 'මෙම දිනයට වසරකට වඩා තිබේ. පෝස්ටුව ඇතුළත් කර නැත.', retry);
+  }
+  return null;
+}
+
 // ─── Message handler ──────────────────────────────────────────────────────────
 
 async function handleIncomingMessage(msg) {
   if (!msg.message || msg.key.fromMe) return;
 
-  // Mark message as read (Blue Ticks)
-  try {
-    await sock.readMessages([msg.key]);
-  } catch (err) {}
-
   const chatId = msg.key.remoteJid;
-  const body =
-    msg.message.conversation ||
-    msg.message.extendedTextMessage?.text ||
-    msg.message.imageMessage?.caption ||
-    '';
+  const content = unwrap(msg.message);
+  const body = textOf(content);
 
-  if (body.trim() === '/id') {
+  if (body === '/id') {
     await sendRepMessage(sock, chatId, { text: card('📌 මෙම chat එකේ ID', chatId) }, { quoted: msg });
     return;
   }
 
   if (chatId !== REP_GROUP_ID) return;
 
-  const hasImage = !!msg.message.imageMessage;
-  const trimmed = body.trim();
+  // Mark message as read (Blue Ticks), only here: other chats belong to the account's owner
+  try {
+    await sock.readMessages([msg.key]);
+  } catch (err) {}
+
+  const picture = pictureOf(content);
+  const hasImage = !!picture;
+  const isManualAdd = /^\/add(\s|$)/i.test(body);
 
   // 1. අනිත් Commands (/list, /cancel ආදිය - මේවාට ෆොටෝ අවශ්ය නැත)
-  if (trimmed.startsWith('/') && !trimmed.startsWith('/add')) {
-    await handleCommand(sock, chatId, trimmed, global.__dispatchNow);
+  if (body.startsWith('/') && !isManualAdd) {
+    await handleCommand(sock, chatId, body, global.__dispatchNow, {
+      delivery: schedulerManager,
+      isAdmin: async () => {
+        try { return isGroupAdmin(await sock.groupMetadata(REP_GROUP_ID), msg.key); } catch { return false; }
+      },
+    });
+    return;
+  }
+
+  if (isOtherPicture(content)) {
+    await sendRepMessage(sock, chatId, { text: card('⚠️ මෙම file වර්ගය භාවිත කළ නොහැක', 'පෝස්ටුව ඇතුළත් කර නැත.', '*ඊළඟ පියවර*\nෆ්ලයර් එක ඡායාරූපයක් (Photo) ලෙස හෝ JPG / PNG file එකක් ලෙස නැවත upload කරන්න.') }, { quoted: msg });
     return;
   }
 
   // 2. ෆොටෝ එකක් නැතුව නිකම්ම /add ගැහුවොත් බ්ලොක් කිරීම
-  if (trimmed.startsWith('/add') && !hasImage) {
+  if (isManualAdd && !hasImage) {
     const flyerMissingMsg = card('📸 ෆ්ලයර් එක අවශ්‍යයි', 'ෆ්ලයර් ඡායාරූපය සමඟ නම සහ උපන්දිනය caption එකේ යොදන්න.', '*Caption උදාහරණය*\n`/add Kasun Perera | 2026-10-20`', 'උදාහරණය වෙනුවට නිවැරදි නම සහ දිනය යොදන්න. ඡායාරූපයක් නොමැතිව පෝස්ටුවක් ඇතුළත් කළ නොහැක.');
     await sendRepMessage(sock, chatId, { text: flyerMissingMsg }, { quoted: msg });
     return;
@@ -326,19 +320,22 @@ async function handleIncomingMessage(msg) {
   // ==========================================
 
   let name, birthday;
-  const isManualAdd = trimmed.startsWith('/add');
 
   // Manual Override (ෆොටෝ එකේ කැප්ෂන් එකට /add ගහලා නම්)
   if (isManualAdd) {
-    const content = trimmed.replace('/add', '').trim();
-    const parts = content.split('|').map((p) => p.trim());
-    if (parts.length < 2) {
+    const parts = body.slice('/add'.length).split('|').map((p) => p.trim());
+    if (parts.length < 2 || !parts[0]) {
       const invalidFormatMsg = card('⚠️ Caption ආකාරය වැරදියි', 'නම සහ දිනය අතර `|` යොදා ෆ්ලයර් එක නැවත upload කරන්න.', '*Caption උදාහරණය*\n`/add Kasun Perera | 2026-10-20`', 'උදාහරණය වෙනුවට නිවැරදි නම සහ දිනය යොදන්න. දිනය YYYY-MM-DD ආකාරයට සඳහන් කරන්න.');
       await sendRepMessage(sock, chatId, { text: invalidFormatMsg }, { quoted: msg });
       return;
     }
     name = parts[0];
     birthday = parts[1];
+    const problem = dateProblem(birthday, localDate(new Date(), TIMEZONE));
+    if (problem) {
+      await sendRepMessage(sock, chatId, { text: problem }, { quoted: msg });
+      return;
+    }
   }
 
   console.log('[Bot] 📸 Image received in Rep Group. Downloading...');
@@ -372,7 +369,7 @@ async function handleIncomingMessage(msg) {
     const uploadDir = path.join(__dirname, 'downloads');
     if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
 
-    imagePath = path.join(uploadDir, `birthday_${Date.now()}.jpg`);
+    imagePath = path.join(uploadDir, `birthday_${Date.now()}_${crypto.randomUUID().slice(0, 8)}.${/png/i.test(picture.mimetype || '') ? 'png' : 'jpg'}`);
     fs.writeFileSync(imagePath, buffer);
     console.log(`[Bot] ✅ Image downloaded to: ${imagePath}`);
   } catch (err) {
@@ -403,6 +400,17 @@ async function handleIncomingMessage(msg) {
     birthday = details.birthday;
   }
 
+  const today = localDate(new Date(), TIMEZONE);
+  if (!isManualAdd) {
+    birthday = flyerDate(birthday, today);
+    const problem = dateProblem(birthday, today);
+    if (problem) {
+      if (fs.existsSync(imagePath)) fs.unlinkSync(imagePath);
+      await editLoading(problem);
+      return;
+    }
+  }
+
   // Duplicate Check
   if (db.postExists({ name, birthday })) {
     if (fs.existsSync(imagePath)) fs.unlinkSync(imagePath);
@@ -421,14 +429,12 @@ async function handleIncomingMessage(msg) {
   });
 
   // Late Dispatch (අද දවසේ උපන්දිනයක් නම්)
-  const today = new Date().toLocaleDateString('en-CA', { timeZone: TIMEZONE }); // YYYY-MM-DD
-
   if (birthday === today) {
     try {
       const urgentMsg = card('🎂 අද උපන්දිනයකි — අනුමැතිය අවශ්‍යයි', `👤 *${name.trim()}*\n📅 ${formatDate(birthday)} (අද)\n📍 Main Group · Post #${id}`, '*මෙය දැන්ම Main Group එකට යවන්නද?*\n👍 — දැන්ම යවන්න\n❌ — පෝස්ටුව අවලංගු කරන්න', 'තෝරාගැනීමට මෙම පණිවිඩයට react කරන්න. ඔබ අනුමත කරන තෙක් මෙය නොයවනු ඇත.');
       
+      db.saveApprovalPrompt(loadingMsg.key, id);
       await editLoading(urgentMsg);
-      reactionCache.set(loadingMsg.key.id, { postId: id, originalKey: loadingMsg.key });
     } catch (err) {
       console.error('[Bot] Failed to send reaction message:', err);
       await editLoading(card('⚠️ අනුමැතිය ඉල්ලා සිටිය නොහැකි විය', `උපන්දිනය #${id} පෝස්ටුව ලෙස සුරැකී ඇත.`, 'නැවත upload කිරීමට පෙර `/list` පරීක්ෂා කර පරිපාලකයා දැනුවත් කරන්න.'));

@@ -18,7 +18,7 @@ const VISION_MODEL = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b';
  */
 function imageToBase64DataUrl(filePath) {
   const bitmap = fs.readFileSync(filePath);
-  return `data:image/jpeg;base64,${Buffer.from(bitmap).toString('base64')}`;
+  return `data:image/${filePath.endsWith('.png') ? 'png' : 'jpeg'};base64,${Buffer.from(bitmap).toString('base64')}`;
 }
 
 async function extractBirthdayDetails(imagePath) {
